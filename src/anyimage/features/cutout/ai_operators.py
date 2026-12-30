@@ -6,7 +6,9 @@ from typing import Literal
 
 import bpy
 
-from ...ai_preferences import configured_max_ai_input_size, configured_tripo_api_key, cutout_model
+from ...ai_preferences import (
+    configured_max_ai_input_size, configured_meshy_api_key, configured_tripo_api_key, cutout_model,
+)
 from ...preferences import addon_preferences
 from ...properties import (
     cutout_alpha_threshold_property,
@@ -29,6 +31,7 @@ from .operators import (
     open_shape_pie, read_image_selection,
 )
 from .shape import CUTOUT_NODE_GROUP_NAMES, DEPTH_CUTOUT_SHAPES
+from .meshy import MESHY_CREDITS, MESHY_MODEL, generate_meshy_model
 from .tripo import SMART_LOW_POLY_CREDITS, TRIPO_MODELS, TRIPO_MODEL_ITEMS, generate_tripo_model, tripo_options
 
 _HIDDEN = {"HIDDEN", "SKIP_SAVE"}
@@ -45,7 +48,8 @@ def cutout(source, points=None, *, shape: Literal["FLAT", "SOLID", "DEPTH_SOLID"
     generate_normal defaults to the scene setting when AI is ready. Pass an
     installed MoGe model key from ai_status() to override the tool for this job.
     Only an explicit model="TRIPO_H31" or model="TRIPO_H35" uploads the
-    selection to the paid Tripo API. Omit shape for Tripo. The upload
+    selection to the paid Tripo API, and only model="MESHY" uploads it to the
+    paid Meshy API. Omit shape for Tripo and Meshy. The upload
     preserves the selection's opacity and ignores alpha_threshold.
     """
     context = bpy.context
@@ -53,7 +57,16 @@ def cutout(source, points=None, *, shape: Literal["FLAT", "SOLID", "DEPTH_SOLID"
         if generate_normal is not None and not isinstance(generate_normal, bool):
             raise TypeError("generate_normal must be a boolean")
         settings = context.scene.anyimage_settings
-        if model in TRIPO_MODELS:
+        if model == MESHY_MODEL:
+            if shape != "FLAT":
+                raise ValueError("Omit shape when using the Meshy model")
+            if generate_normal is not None:
+                raise ValueError("Meshy uses its own textures")
+            selection = bind_cutout_selection(context, source, points)
+            steps = generate_meshy_model(
+                **selection, key=configured_meshy_api_key(), pbr=settings.cutout_meshy_pbr,
+            )
+        elif model in TRIPO_MODELS:
             if shape != "FLAT":
                 raise ValueError("Omit shape when using a Tripo model")
             if generate_normal is not None:
@@ -244,6 +257,51 @@ class GenerateTripoModel(JobOperator, bpy.types.Operator):
         return "Tripo model is ready"
 
 
+class GenerateMeshyModel(JobOperator, bpy.types.Operator):
+    bl_idname = "anyimage.generate_meshy_model"
+    bl_label = "Meshy"
+    bl_description = "Generate textured models from Cutout selections using the paid Meshy API"
+    bl_options = {"INTERNAL"}
+    starting_message = "Preparing Cutout Selection"
+
+    source_object_name: bpy.props.StringProperty(options=_HIDDEN)
+    selection_path_json: bpy.props.StringProperty(options=_HIDDEN)
+    pbr: bpy.props.BoolProperty(default=True, options=_HIDDEN)
+    skip_confirmation: bpy.props.BoolProperty(name="Don't Ask Again", default=False, options={"SKIP_SAVE"})
+
+    def invoke(self, context, _event):
+        try:
+            configured_meshy_api_key()
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if addon_preferences(context).meshy_skip_confirmation:
+            return self.execute(context)
+        return context.window_manager.invoke_props_dialog(
+            self, title="Meshy", width=450, confirm_text="Generate Model", text_ctxt="AnyImage",
+        )
+
+    def draw(self, _context):
+        message = bpy.app.translations.pgettext_iface("Upload the selection to Meshy and spend about {credits} credits?")
+        self.layout.label(text=message.format(credits=MESHY_CREDITS), icon="QUESTION", translate=False)
+        self.layout.prop(self, "skip_confirmation")
+
+    def bind(self, context):
+        self._key = configured_meshy_api_key()
+        self._source = require_image_empty(self.source_object_name)
+        self._path = SelectionPath.from_json(self.selection_path_json)
+        self._target = CutoutTarget.bind(context, self._source)
+        self._preview_area = context.area
+        if self.skip_confirmation:
+            addon_preferences(context).meshy_skip_confirmation = True
+            context.preferences.is_dirty = True
+
+    def run(self):
+        yield from generate_meshy_model(self._target, self._source, self._path, key=self._key, pbr=self.pbr)
+        configure_viewport_shading(self._target.view_layer, self._preview_area)
+        return "Meshy model is ready"
+
+
 class CutoutGesture(SharedCutoutGesture):
     bl_idname = "anyimage.cutout_gesture"
     bl_label = "Start Cutout Selection"
@@ -251,17 +309,24 @@ class CutoutGesture(SharedCutoutGesture):
     def _read_gesture_settings(self, context):
         super()._read_gesture_settings(context)
         self._model = context.scene.anyimage_settings.cutout_model
-        self.finish_label = "Generate Model" if self._model in TRIPO_MODELS else "Choose Shape"
+        generated = self._model in TRIPO_MODELS or self._model == MESHY_MODEL
+        self.finish_label = "Generate Model" if generated else "Choose Shape"
 
     def _draw_selection_fill(self, color):
-        if self._model in TRIPO_MODELS:
+        if self._model in TRIPO_MODELS or self._model == MESHY_MODEL:
             return ImageGesture._draw_selection_fill(self, color)
         return super()._draw_selection_fill(color)
 
     def _submit_selection_path(self, context, event, source_object, selection_path):
+        settings = context.scene.anyimage_settings
+        if self._model == MESHY_MODEL:
+            bpy.ops.anyimage.generate_meshy_model(
+                "INVOKE_DEFAULT", source_object_name=source_object.name,
+                selection_path_json=selection_path.to_json(), pbr=settings.cutout_meshy_pbr,
+            )
+            return {"FINISHED"}
         if self._model not in TRIPO_MODELS:
             return super()._submit_selection_path(context, event, source_object, selection_path)
-        settings = context.scene.anyimage_settings
         bpy.ops.anyimage.generate_tripo_model(
             "INVOKE_DEFAULT", source_object_name=source_object.name,
             selection_path_json=selection_path.to_json(), **tripo_options(settings, self._model),

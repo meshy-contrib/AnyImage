@@ -133,6 +133,14 @@ class PreferencesTest(BlenderTestCase):
         self.assertFalse(properties["enable_tripo"]["default"])
         self.assertEqual(properties["tripo_api_key"]["subtype"], "PASSWORD")
         self.assertFalse(properties["tripo_skip_confirmation"]["default"])
+        self.assertIn("enable_meshy", setup.properties)
+        meshy = ["meshy_api_key", "meshy_skip_confirmation"]
+        self.assertTrue(set(meshy).isdisjoint(setup.properties))
+        enabled = self.draw_preferences("UNAVAILABLE", {}, enable_meshy=True)
+        self.assertEqual(enabled.properties[-3:], ["balloon_profile_algorithm", *meshy])
+        self.assertFalse(properties["enable_meshy"]["default"])
+        self.assertEqual(properties["meshy_api_key"]["subtype"], "PASSWORD")
+        self.assertFalse(properties["meshy_skip_confirmation"]["default"])
         self.assertEqual([name for name, _ in setup.operators], ["anyimage.setup_ai_server"])
         self.assertFalse(any(label.get("icon") == "FILE_FOLDER" for label in setup.labels))
 
@@ -200,9 +208,10 @@ class PreferencesTest(BlenderTestCase):
                 self.assertEqual(layout.row.return_value.operator.call_args.kwargs["text"], "Download Again")
 
 
-    def draw_preferences(self, state, catalog, enable_tripo=False):
+    def draw_preferences(self, state, catalog, enable_tripo=False, enable_meshy=False):
         preferences = self.anyimage.Preferences()
         preferences.enable_tripo = enable_tripo
+        preferences.enable_meshy = enable_meshy
         preferences.layout = RecordingLayout()
         preferences.geometry_model = "MOGE2_VITS_NORMAL"
         preferences.background_model = "BEN3"

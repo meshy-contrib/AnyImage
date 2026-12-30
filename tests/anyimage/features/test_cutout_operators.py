@@ -109,6 +109,55 @@ class CutoutOperatorsTest(BlenderTestCase):
         self.assertIs(operator.invoke(context, None), operator.execute.return_value)
         context.window_manager.invoke_props_dialog.assert_not_called()
 
+    def test_meshy_selection_and_dialog_confirm_before_upload(self):
+        module = self.cutout_main
+        settings = SimpleNamespace(cutout_model="MESHY", cutout_gesture="LASSO", cutout_meshy_pbr=False)
+        context = SimpleNamespace(scene=SimpleNamespace(anyimage_settings=settings))
+        source = SimpleNamespace(name="Source")
+        path = module.SelectionPath(((0, 0), (10, 0), (0, 10)))
+        gesture = module.CutoutGesture()
+        gesture._read_gesture_settings(context)
+        self.assertEqual(gesture.finish_label, "Generate Model")
+        with patch.object(self.fake_bpy, "ops", Mock(), create=True) as ops:
+            self.assertEqual(gesture._submit_selection_path(context, None, source, path), {"FINISHED"})
+            ops.anyimage.generate_meshy_model.assert_called_once_with(
+                "INVOKE_DEFAULT", source_object_name="Source", selection_path_json=path.to_json(), pbr=False,
+            )
+
+        saved = SimpleNamespace(addons=self.fake_bpy.context.preferences.addons, is_dirty=False)
+        context = SimpleNamespace(window_manager=Mock(), preferences=saved, area=Mock())
+        preferences = saved.addons["anyimage"].preferences
+        preferences.enable_meshy = True
+        preferences.meshy_api_key = ""
+        preferences.meshy_skip_confirmation = False
+        operator = module.GenerateMeshyModel()
+        operator.report = Mock()
+        self.assertEqual(operator.invoke(context, None), {"CANCELLED"})
+        preferences.meshy_api_key = "test"
+        dialog = context.window_manager.invoke_props_dialog
+        self.assertIs(operator.invoke(context, None), dialog.return_value)
+        operator.layout = Mock()
+        operator.draw(context)
+        self.assertIn("Meshy and spend about 30 credits", operator.layout.label.call_args.kwargs["text"])
+        operator.source_object_name = "Source"
+        operator.selection_path_json = json.dumps({"points": [[0, 0], [10, 0], [0, 10]]})
+        operator.pbr = False
+        operator.skip_confirmation = True
+        with (
+            patch.object(module, "require_image_empty", return_value=Mock()),
+            patch.object(module.CutoutTarget, "bind"),
+            patch.object(module, "generate_meshy_model", return_value=iter(())) as generate,
+            patch.object(module, "configure_viewport_shading"),
+        ):
+            operator.bind(context)
+            self.assertTrue(preferences.meshy_skip_confirmation)
+            self.assertTrue(saved.is_dirty)
+            preferences.meshy_api_key = "changed"
+            list(operator.run())
+            self.assertEqual(generate.call_args.kwargs, {"key": "test", "pbr": False})
+        operator.execute = Mock()
+        self.assertIs(operator.invoke(context, None), operator.execute.return_value)
+
     def test_cutout_gestures_use_click_or_drag_and_lasso_finishes_on_release(self):
         from mathutils import Matrix
 
@@ -394,6 +443,10 @@ class CutoutOperatorsTest(BlenderTestCase):
         self.assertEqual([event[1] for event in layout.events], [
             "cutout_gesture", "cutout_model", "cutout_tripo_pbr", "cutout_tripo_delight",
         ])
+        settings.cutout_model = "MESHY"
+        layout = Layout()
+        cutout_tool.draw_settings(context, layout, None)
+        self.assertEqual([event[1] for event in layout.events], ["cutout_gesture", "cutout_model", "cutout_meshy_pbr"])
 
 
     def test_cutout_ai_response_crops_validated_source_and_reuses_selection(self):

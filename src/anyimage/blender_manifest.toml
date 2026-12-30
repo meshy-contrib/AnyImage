@@ -15,7 +15,7 @@ license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 clipboard = "Paste images from the system clipboard"
-network = "Set up local AI and send selected pixels to Tripo when enabled"
+network = "Set up local AI; send selections to Tripo or Meshy when enabled"
 files = "Read source and clipboard images, and save image edits"
 
 [build]

@@ -1,6 +1,7 @@
 from anyimage.common import depth_geometry
 from anyimage.common.depth_geometry import DEPTH_LIMIT_MEDIAN_FACTOR
 
+from math import pi
 from unittest.mock import Mock, patch
 import anyimage
 import bpy
@@ -15,7 +16,9 @@ from anyimage.common import image as image_data
 from anyimage.common import material as material_data
 from anyimage.common import node
 from anyimage.common.selection import ImageEditWarning, SelectionPath
+from anyimage.features.cutout import generated_model
 from anyimage.features.cutout import geometry as cutout_geometry
+from anyimage.features.cutout.generated_model import import_generated_model
 from anyimage.features.cutout import object as cutout_main
 from anyimage.features.cutout import shape as cutout_shape
 from anyimage.features.cutout.boundary_padding import pad_cutout_images
@@ -484,6 +487,9 @@ def test_tripo_requires_opt_in_and_key(api_source, monkeypatch, enabled, key, er
     request.assert_not_called()
 
 
+TRIPO_IMPORT = {"provider": "Tripo", "front_rotation": -pi / 2}
+
+
 @pytest.fixture
 def tripo_api(monkeypatch):
     from types import SimpleNamespace
@@ -728,8 +734,8 @@ def test_tripo_material_uses_delivered_maps(api_source, tripo_api, tripo_glbs, h
     expected = rgba if delight else compensated_rgba(rgba, *color_compensation(bpy.context.scene))
     images = set(bpy.data.images)
     # An unavailable view layer must not prevent import into a surviving collection.
-    obj = tripo_api.import_tripo_model(
-        replace(target, view_layer=None), tripo_glbs[has_packed_map], (-1, 1, -1, 1), "Cube", "Heart", delight=delight,
+    obj = import_generated_model(
+        replace(target, view_layer=None), tripo_glbs[has_packed_map], (-1, 1, -1, 1), "Cube", "Heart", **TRIPO_IMPORT, delight=delight,
     )
     assert obj.users_collection == (target.collection,)
     assert list(bpy.data.materials) == [obj.active_material]
@@ -780,7 +786,7 @@ def test_tripo_rejects_multiple_materials_before_replacing_them(api_source, trip
     objects = set(bpy.data.objects)
     materials = set(bpy.data.materials)
     with pytest.raises(ValueError, match="single Tripo material"):
-        tripo_api.import_tripo_model(target, model, (-1, 1, -1, 1), "Cube", "Heart", delight=False)
+        import_generated_model(target, model, (-1, 1, -1, 1), "Cube", "Heart", **TRIPO_IMPORT, delight=False)
     assert set(bpy.data.objects) == objects and set(bpy.data.materials) == materials
 
 
@@ -789,9 +795,9 @@ def test_failed_tripo_material_only_removes_imported_data(api_source, tripo_api,
     bpy.data.materials.new("Existing unused material")
     blocks = (bpy.data.scenes, bpy.data.objects, bpy.data.meshes, bpy.data.materials, bpy.data.images)
     before = [set(items) for items in blocks]
-    monkeypatch.setattr(tripo_api, "load_geometry_image", Mock(side_effect=OSError("Cannot load texture")))
+    monkeypatch.setattr(generated_model, "load_geometry_image", Mock(side_effect=OSError("Cannot load texture")))
     with pytest.raises(OSError, match="Cannot load texture"):
-        tripo_api.import_tripo_model(target, tripo_glbs[True], (-1, 1, -1, 1), "Cube", "Heart", delight=False)
+        import_generated_model(target, tripo_glbs[True], (-1, 1, -1, 1), "Cube", "Heart", **TRIPO_IMPORT, delight=False)
     assert [set(items) for items in blocks] == before
 
 
@@ -1116,3 +1122,161 @@ def test_job_creates_cutout_after_source_is_deleted(tmp_path, monkeypatch, switc
         assert "Cutout placement" not in bpy.data.objects
     finally:
         steps.close()
+
+
+@pytest.fixture
+def meshy_api(monkeypatch):
+    from types import SimpleNamespace
+    from anyimage.features.cutout import meshy
+
+    prefs = SimpleNamespace(enable_meshy=True, meshy_api_key=" secret ")
+    monkeypatch.setattr(anyimage.ai_preferences, "addon_preferences", lambda context=None: prefs)
+    monkeypatch.setattr(meshy, "require_online_access", lambda: None)
+    monkeypatch.setattr(anyimage.runtime, "sleep", lambda seconds: iter(()))
+    return meshy
+
+
+@pytest.mark.parametrize("enabled, key, error", [
+    (False, "unused", "Experimental Features"),
+    (True, "  ", "Meshy API Key"),
+])
+def test_meshy_requires_opt_in_and_key(api_source, monkeypatch, enabled, key, error):
+    from types import SimpleNamespace
+
+    prefs = SimpleNamespace(enable_meshy=enabled, meshy_api_key=key)
+    monkeypatch.setattr(anyimage.ai_preferences, "addon_preferences", lambda context=None: prefs)
+    with patch.object(anyimage.runtime, "request") as request, pytest.raises(RuntimeError, match=error):
+        anyimage.cutout(api_source, model="MESHY").wait()
+    request.assert_not_called()
+
+
+def test_queued_meshy_places_front_of_model_at_selection(api_source, meshy_api, tmp_path, monkeypatch, capsys):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+
+    model = tmp_path / "meshy.glb"
+    bpy.ops.mesh.primitive_cube_add()
+    # Meshy faces +Z in glTF, -Y in Blender. Recess the upper right corner on its front side.
+    vertex = next(v for v in bpy.context.object.data.vertices if v.co.x > 0 and v.co.y < 0 and v.co.z > 0)
+    vertex.co.y = -0.5
+    material = bpy.data.materials.new("Imported")
+    material.use_nodes = True
+    bpy.context.object.data.materials.append(material)
+    tree = material.node_tree
+    texture = tree.nodes.new("ShaderNodeTexImage")
+    Image.new("RGB", (4, 4), (191, 96, 42)).save(tmp_path / "base.png")
+    texture.image = bpy.data.images.load(str(tmp_path / "base.png"))
+    shader = next(node for node in tree.nodes if node.type == "BSDF_PRINCIPLED")
+    tree.links.new(texture.outputs["Color"], shader.inputs["Base Color"])
+    bpy.ops.export_scene.gltf(filepath=str(model), use_selection=True, export_format="GLB")
+    bpy.data.objects.remove(bpy.context.object)
+
+    calls, submissions = [], []
+    statuses = iter(("PENDING", "IN_PROGRESS", "SUCCEEDED"))
+
+    def request(method, url, **options):
+        yield
+        calls.append((method, url))
+        assert options["headers"]["User-Agent"] == meshy_api.USER_AGENT
+        if url == "https://cdn.example/model.glb":
+            assert "Authorization" not in options["headers"]
+            options["output"].write_bytes(model.read_bytes())
+            return options["output"]
+        assert options["headers"]["Authorization"] == "Bearer secret"
+        if method == "POST":
+            submissions.append(options["json"])
+            return {"id": "task", "status": "PENDING"}
+        return {
+            "status": next(statuses), "progress": 50, "task_error": None,
+            "output": {"model_urls": {"glb": "https://cdn.example/model.glb"}},
+        }
+
+    monkeypatch.setattr(meshy_api.runtime, "request", request)
+    api_source.location = (2, 3, 4)
+    bpy.context.scene.anyimage_settings.cutout_meshy_pbr = False
+    job = anyimage.cutout(api_source, model="MESHY")
+    bpy.context.scene.anyimage_settings.cutout_meshy_pbr = True
+    obj = job.wait()
+
+    params, = submissions
+    image = params.pop("image_url")
+    assert image.startswith("data:image/png;base64,")
+    assert Image.open(BytesIO(base64.b64decode(image.partition(",")[2]))).format == "PNG"
+    assert params == {
+        "ai_model": "latest", "texture_model": "meshy-7", "should_texture": True,
+        "texture_resolution": "2k", "enable_pbr": False, "should_remesh": True,
+        "topology": "triangle", "target_polycount": 20000, "target_formats": ["glb"],
+    }
+    assert calls == [
+        ("POST", "https://api.meshy.ai/openapi/v2/image-to-3d"),
+        *[("GET", "https://api.meshy.ai/openapi/v2/tasks/task")] * 3,
+        ("GET", "https://cdn.example/model.glb"),
+    ]
+    # The image plane maps mesh Z to world Y and mesh -Y to world Z.
+    front = np.array(obj.location) + np.array([1, 1, .5]) * obj.dimensions.x / 2
+    assert any(np.allclose(obj.matrix_world @ v.co, front) for v in obj.data.vertices)
+    assert obj.name == "Cutout API.001" and obj.data.name == "Cutout API"
+    assert "Meshy task task" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status,body,expected", [
+    (400, b'{"code":"parameter_unknown","message":"Bad secret"}', "Meshy HTTP 400 (parameter_unknown): Bad ***"),
+    (401, b"", "Check the API key"),
+    (402, b'{"message":"Insufficient funds"}', "credits and plan of your Meshy account: Insufficient funds"),
+    (429, b'{"code":"pending_task_limit_reached"}', "concurrency limit"),
+    (429, b'{"code":"rate_limit_exceeded"}', "Too many Meshy requests"),
+    (502, b"<html>Internal details</html>", "Meshy HTTP 502"),
+])
+def test_meshy_explains_request_failures(api_source, meshy_api, monkeypatch, status, body, expected):
+    from blendjob import HTTPError
+
+    calls = []
+
+    def request(method, url, **options):
+        yield
+        calls.append(method)
+        raise HTTPError(status, body)
+
+    monkeypatch.setattr(meshy_api.runtime, "request", request)
+    with pytest.raises(RuntimeError) as caught:
+        anyimage.cutout(api_source, model="MESHY").wait()
+    assert expected in str(caught.value)
+    assert "secret" not in str(caught.value) and "<html>" not in str(caught.value)
+    assert calls == ["POST"]
+
+
+@pytest.mark.parametrize("status,task_error,expected", [
+    ("FAILED", {"message": "Invalid secret input"}, "Invalid *** input"),
+    ("CANCELED", None, "CANCELED"),
+])
+def test_meshy_failure_reports_task_without_resubmitting(
+    api_source, meshy_api, monkeypatch, status, task_error, expected,
+):
+    calls = []
+
+    def request(method, path, key, **options):
+        yield
+        calls.append(path)
+        return {"id": "task-123"} if method == "POST" else {"status": status, "task_error": task_error}
+
+    monkeypatch.setattr(meshy_api, "meshy_request", request)
+    with pytest.raises(RuntimeError) as caught:
+        anyimage.cutout(api_source, model="MESHY").wait()
+    assert expected in str(caught.value) and "[Meshy task-123]" in str(caught.value)
+    assert calls == ["image-to-3d", "tasks/task-123"]
+
+
+def test_meshy_is_opt_in_and_never_the_local_fallback(api_source, meshy_api, monkeypatch):
+    from anyimage import ai_preferences, ai_ui
+
+    monkeypatch.setattr(ai_ui, "model_available", lambda key: False)
+    settings = bpy.context.scene.anyimage_settings
+    ai_preferences.addon_preferences().geometry_model = "MOGE3_VITL"
+    assert [item[1] for item in ai_ui.cutout_model_items(settings, bpy.context)] == ["Local", "Meshy"]
+    assert settings.cutout_model == "NONE"
+    settings.cutout_model = "MESHY"
+    assert settings.cutout_model == "MESHY"
+    assert ai_preferences.cutout_model(bpy.context) == "MOGE3_VITL"
+    with pytest.raises(RuntimeError, match="Omit shape"):
+        anyimage.cutout(api_source, shape="SOLID", model="MESHY").wait()

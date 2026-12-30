@@ -2,7 +2,7 @@
 
 import bpy
 
-from .ai_preferences import configured_model, tripo_enabled
+from .ai_preferences import configured_model, meshy_enabled, tripo_enabled
 from .common.image import image_size
 from .common.image_target import editable_image, is_image_object
 from .menus import SeamlessGroupMenu, draw_color_actions, draw_image_menu_header
@@ -11,6 +11,7 @@ from .features.sequences import CleanUnusedSequences
 from .features.to_world import ToWorld
 from .features.bake_mesh import BakeMesh
 from .features.ai_setup import OpenAIEnvironmentSettings, SetupAIServer, UnloadModels
+from .features.cutout.meshy import MESHY_MODEL, MESHY_MODEL_ITEM
 from .features.cutout.tripo import SMART_LOW_POLY_CREDITS, TRIPO_MODELS, TRIPO_MODEL_ITEMS
 from .features.to_panorama import ToPanorama
 from .features.to_depth_plane import ToDepthPlane, ToReliefPlane
@@ -97,11 +98,13 @@ def upscale_menu_label(context):
 
 def cutout_model_items(_settings, context):
     items = [(m.key, m.tier, m.label, m.enum_value) for m in MOGE_MODELS.values() if model_available(m.key)]
-    # The fallback must always be local, even when only Tripo is available.
+    # The fallback must always be local, even when only cloud models are available.
     if not items:
         items.append(("NONE", "Local", "", -1))
     if tripo_enabled(context):
         items.extend(TRIPO_MODEL_ITEMS)
+    if meshy_enabled(context):
+        items.append(MESHY_MODEL_ITEM)
     return items
 
 
@@ -153,6 +156,11 @@ class Settings(SettingsLite):
         description=f"Generate a low-poly triangle mesh for {SMART_LOW_POLY_CREDITS} additional Tripo credits",
         default=False,
     )
+    cutout_meshy_pbr: bpy.props.BoolProperty(
+        name="PBR",
+        description="Turn off to derive roughness and normals with O Texture to Layer",
+        default=True,
+    )
 
 
 class CutoutTool(SharedCutoutTool):
@@ -160,8 +168,11 @@ class CutoutTool(SharedCutoutTool):
         settings = context.scene.anyimage_settings
         layout.prop(settings, "cutout_gesture")
         model = settings.cutout_model
-        if model != "NONE" or tripo_enabled(context):
+        if model != "NONE" or tripo_enabled(context) or meshy_enabled(context):
             layout.prop(settings, "cutout_model")
+        if model == MESHY_MODEL:
+            layout.prop(settings, "cutout_meshy_pbr")
+            return
         if model in TRIPO_MODELS:
             layout.prop(settings, "cutout_tripo_pbr")
             layout.prop(settings, "cutout_tripo_delight")

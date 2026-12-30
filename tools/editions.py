@@ -16,6 +16,8 @@ AI_PATHS = (
     "common/image_input.py",
     "features/ai_setup.py",
     "features/cutout/ai_operators.py",
+    "features/cutout/generated_model.py",
+    "features/cutout/meshy.py",
     "features/cutout/tripo.py",
     "features/remove_bg.py",
     "features/to_depth_plane.py",

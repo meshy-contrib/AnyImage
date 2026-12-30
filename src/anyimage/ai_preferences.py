@@ -76,6 +76,20 @@ def configured_tripo_api_key():
     return key
 
 
+def meshy_enabled(context=None):
+    return getattr(addon_preferences(context), "enable_meshy", False)
+
+
+def configured_meshy_api_key():
+    preferences = addon_preferences()
+    if not getattr(preferences, "enable_meshy", False):
+        raise ValueError("Enable Meshy in Experimental Features")
+    key = preferences.meshy_api_key.strip()
+    if not key:
+        raise ValueError("Set the Meshy API Key in Any Image preferences under Cutout")
+    return key
+
+
 def configured_max_ai_input_size(context=None):
     preferences = addon_preferences(context)
     value = int(getattr(preferences, "max_ai_input_size", DEFAULT_MAX_AI_INPUT_SIZE))
@@ -131,6 +145,20 @@ class Preferences(PreferencesLite):
     tripo_skip_confirmation: bpy.props.BoolProperty(
         name="Don't Ask Again",
         description="Skip confirmation before uploading the selection and spending Tripo credits",
+        default=False,
+    )
+
+    enable_meshy: bpy.props.BoolProperty(
+        name="Meshy",
+        description="Generate textured models from Cutout selections using the paid Meshy API",
+        default=False,
+    )
+    meshy_api_key: bpy.props.StringProperty(
+        name="Meshy API Key", subtype="PASSWORD", options={"HIDDEN"},
+    )
+    meshy_skip_confirmation: bpy.props.BoolProperty(
+        name="Don't Ask Again",
+        description="Skip confirmation before uploading the selection and spending Meshy credits",
         default=False,
     )
 
@@ -224,6 +252,7 @@ class Preferences(PreferencesLite):
 
         experimental = self._draw_box(layout, "Experimental Features")
         experimental.prop(self, "enable_tripo")
+        experimental.prop(self, "enable_meshy")
         super().draw(_context)
 
     def _draw_cutout(self, tools):
@@ -231,6 +260,9 @@ class Preferences(PreferencesLite):
         if self.enable_tripo:
             tools.prop(self, "tripo_api_key")
             tools.prop(self, "tripo_skip_confirmation")
+        if self.enable_meshy:
+            tools.prop(self, "meshy_api_key")
+            tools.prop(self, "meshy_skip_confirmation")
 
     @staticmethod
     def _draw_model_status(layout, model, ready_label):
